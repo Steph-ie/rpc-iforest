@@ -1,0 +1,72 @@
+import matplotlib.pyplot as plt
+import numpy as np
+
+plt.rcParams["figure.dpi"] = 150
+
+# --- 图 1：筛选漏斗 / 拦截对比（原始事件 vs 注入电噪） ---
+n_raw_total = int((feat_df["true_muon_flag"] == 1).sum())
+n_noise_total = int((feat_df["true_muon_flag"] == 0).sum())
+
+raw_pass_3of5 = int(((feat_df["true_muon_flag"] == 1) & pass_3of5).sum())
+noise_pass_3of5 = int(((feat_df["true_muon_flag"] == 0) & pass_3of5).sum())
+
+if "track_iforest_pred" in feat_df.columns:
+    raw_after_if = int(((feat_df["true_muon_flag"] == 1) & pass_3of5 & (feat_df["track_iforest_pred"] == 1)).sum())
+    noise_after_if = int(((feat_df["true_muon_flag"] == 0) & pass_3of5 & (feat_df["track_iforest_pred"] == 1)).sum())
+else:
+    raw_after_if, noise_after_if = raw_pass_3of5, noise_pass_3of5
+
+stages = ["Input", "After 3/5 + dt", "After 3/5 & iForest(inlier)"]
+raw_counts = [n_raw_total, raw_pass_3of5, raw_after_if]
+noise_counts = [n_noise_total, noise_pass_3of5, noise_after_if]
+
+x = np.arange(len(stages))
+w = 0.36
+
+fig, ax = plt.subplots(figsize=(7.5, 4.2))
+b1 = ax.bar(x - w / 2, raw_counts, width=w, label="Raw Geant4 Muon Events")
+b2 = ax.bar(x + w / 2, noise_counts, width=w, label="Injected Noise Events")
+ax.set_yscale("log")
+ax.set_xticks(x)
+ax.set_xticklabels(stages)
+ax.set_ylabel("Event Count (log scale)")
+ax.set_title("Cascaded Filtering Funnel: 3/5 Coincidence + Track iForest")
+ax.legend()
+ax.grid(axis="y", linestyle="--", alpha=0.4)
+
+for bars in (b1, b2):
+    for bar in bars:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h * 1.12, f"{int(h)}", ha="center", va="bottom", fontsize=8)
+
+plt.tight_layout()
+plt.savefig("fig1_filtering_funnel.png")
+plt.show()
+
+# --- 图 2：3/5 候选集中“直线残差 vs 平均表观速度”分布 ---
+cand_df = feat_df.loc[pass_3of5].copy()
+raw_cand = cand_df[cand_df["true_muon_flag"] == 1]
+noise_cand = cand_df[cand_df["true_muon_flag"] == 0]
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+
+axes[0].scatter(raw_cand["line_rms_cm"], raw_cand["speed_mean_cm_ns"], alpha=0.75, s=28, label="Raw Muon (3/5 pass)")
+axes[0].scatter(noise_cand["line_rms_cm"], noise_cand["speed_mean_cm_ns"], alpha=0.75, s=28, marker="x", label="Coincidence Noise (3/5 pass)")
+axes[0].axhline(30.0, linestyle="--", linewidth=1, label="~c (30 cm/ns)")
+axes[0].set_xlabel("Track Line RMS Residual (cm)")
+axes[0].set_ylabel("Mean Apparent Speed (cm/ns)")
+axes[0].set_title("Kinematics vs. Linearity (3/5 Candidates)")
+axes[0].legend(fontsize=8)
+axes[0].grid(True, linestyle="--", alpha=0.35)
+
+axes[1].hist(raw_cand["line_rms_cm"], bins=15, alpha=0.65, label="Raw Muon")
+axes[1].hist(noise_cand["line_rms_cm"], bins=15, alpha=0.65, label="Coincidence Noise")
+axes[1].set_xlabel("Track Line RMS Residual (cm)")
+axes[1].set_ylabel("Count")
+axes[1].set_title("Residual Distribution After 3/5")
+axes[1].legend(fontsize=8)
+axes[1].grid(True, linestyle="--", alpha=0.35)
+
+plt.tight_layout()
+plt.savefig("fig2_track_features_vs_noise.png")
+plt.show()
