@@ -1,0 +1,162 @@
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+
+# 若当前 Notebook 已有 df 可直接复用；否则取消下一行注释读取 CSV
+# df = pd.read_csv("/Users/stephanie/Desktop/rpc_iforest/g4_muon_hits.csv")
+
+rng = np.random.default_rng(123)
+
+# 1. 加大高频电噪量级（2000 个噪声事件），并混入少量“短时间窗内巧合跨 >=3 层”的难缠噪声
+n_noise_events = 2000
+noise_rows = []
+for i in range(n_noise_events):
+    eid = 900000 + i
+    r = rng.random()
+    if r < 0.85:
+        # 85%：单层随机电子/暗计数噪声
+        k_hits = 1
+        layers = rng.integers(0, 5, size=1)
+        times = rng.uniform(0.0, 5000.0, size=1)
+    elif r < 0.97:
+        # 12%：双层随机伪击中，时间跨度较散
+        k_hits = 2
+        layers = rng.choice(5, size=2, replace=False)
+        times = rng.uniform(0.0, 5000.0, size=2)
+    else:
+        # 3%：较难缠的“巧合多击中噪声”（凑出 3 层且时间落入短窗口，但空间坐标完全随机乱跳）
+        k_hits = 3
+        layers = rng.choice(5, size=3, replace=False)
+        t0 = rng.uniform(0.0, 5000.0)
+        times = t0 + rng.uniform(-10.0, 10.0, size=3)
+
+    for l_id, t_val in zip(layers, times):
+        noise_rows.append({
+            "event_id": eid,
+            "layer_id": int(l_id),
+            "x_cm": float(rng.uniform(-30.0, 30.0)),
+            "y_cm": float(rng.uniform(-30.0, 30.0)),
+            "time_ns": float(t_val),
+            "edep_keV": float(rng.exponential(scale=0.15)),
+            "n_steps": 1,
+            "is_true_muon": 0,
+        })
+
+df_big_noise = pd.concat([df, pd.DataFrame(noise_rows)], ignore_index=True)
+
+# 2. 按事件提取“直线度残差”与“速度一致性（位移/时间比）”特征
+# 若你有真实层间距（单位 cm），把 dz_per_layer 改成实际值
+dz_per_layer = 5.0
+
+
+def extract_event_track_features(g: pd.DataFrame) -> pd.Series:
+    g_sorted = g.sort_values(["time_ns", "layer_id"]).reset_index(drop=True)
+    n_hits = len(g_sorted)
+    n_layers = g_sorted["layer_id"].nunique()
+    layer_span = int(g_sorted["layer_id"].max() - g_sorted["layer_id"].min())
+    time_span_ns = float(g_sorted["time_ns"].max() - g_sorted["time_ns"].min())
+    edep_sum = float(g_sorted["edep_keV"].sum())
+    edep_mean = float(g_sorted["edep_keV"].mean())
+
+    z = g_sorted["layer_id"].to_numpy(dtype=float) * dz_per_layer
+    x = g_sorted["x_cm"].to_numpy(dtype=float)
+    y = g_sorted["y_cm"].to_numpy(dtype=float)
+    t = g_sorted["time_ns"].to_numpy(dtype=float)
+
+    # 直线拟合残差（至少 3 个不同 z 位置才拟合直线，否则记为较大惩罚值或 0）
+    if len(np.unique(z)) >= 3:
+        kx, bx = np.polyfit(z, x, 1)
+        ky, by = np.polyfit(z, y, 1)
+        rx = x - (kx * z + bx)
+        ry = y - (ky * z + by)
+        line_rms_cm = float(np.sqrt(np.mean(rx**2 + ry**2)))
+    else:
+        line_rms_cm = 15.0
+
+    # 相邻击中步的“速度一致性”（位移 / 时间差，单位 cm/ns）
+    if n_hits >= 2:
+        dx = np.diff(x)
+        dy = np.diff(y)
+        dz = np.diff(z)
+        dt = np.abs(np.diff(t))
+        dr = np.sqrt(dx**2 + dy**2 + dz**2)
+        # 避免 dt=0 除零，用最小时间分辨率 0.05 ns 保护
+        speeds = dr / np.maximum(dt, 0.05)
+        speed_mean = float(np.mean(speeds))
+        speed_max = float(np.max(speeds))
+        xy_disp_total = float(np.hypot(x[-1] - x[0], y[-1] - y[0]))
+    else:
+        speed_mean = 0.0
+        speed_max = 0.0
+        xy_disp_total = 0.0
+
+    return pd.Series({
+        "n_hits": n_hits,
+        "n_layers": n_layers,
+        "layer_span": layer_span,
+        "time_span_ns": time_span_ns,
+        "edep_sum_keV": edep_sum,
+        "edep_mean_keV": edep_mean,
+        "line_rms_cm": line_rms_cm,
+        "speed_mean_cm_ns": speed_mean,
+        "speed_max_cm_ns": speed_max,
+        "xy_disp_total_cm": xy_disp_total,
+        "true_muon_flag": int(g_sorted["is_true_muon"].max()),
+    })
+
+
+feat_df = df_big_noise.groupby("event_id", as_index=False).apply(extract_event_track_features, include_groups=False)
+
+# 3. 3/5 符合初筛
+pass_3of5 = (
+    (feat_df["n_layers"] >= 3)
+    & (feat_df["layer_span"] >= 2)
+    & (feat_df["time_span_ns"] <= 20.0)
+)
+
+# 4. 在通过 3/5 的候选事件上（或全集上）用径迹几何与速度特征跑无监督 Isolation Forest
+track_cols = [
+    "line_rms_cm",
+    "speed_mean_cm_ns",
+    "speed_max_cm_ns",
+    "xy_disp_total_cm",
+    "time_span_ns",
+    "edep_mean_keV",
+]
+
+cand_mask = pass_3of5.copy()
+if cand_mask.sum() >= 5:
+    X_cand = feat_df.loc[cand_mask, track_cols].fillna(0.0)
+    iso_track = IsolationForest(n_estimators=300, contamination="auto", random_state=42)
+    pred_cand = iso_track.fit_predict(X_cand)
+    score_cand = -iso_track.decision_function(X_cand)
+
+    feat_df["track_iforest_pred"] = 0
+    feat_df["track_anomaly_score"] = np.nan
+    feat_df.loc[cand_mask, "track_iforest_pred"] = pred_cand
+    feat_df.loc[cand_mask, "track_anomaly_score"] = score_cand
+
+    # 在 3/5 候选中，保留“符合 3/5 且未被 iForest 判为径迹异常（== 1）”的干净径迹候选
+    feat_df["clean_muon_track"] = pass_3of5 & (feat_df["track_iforest_pred"] == 1)
+else:
+    feat_df["clean_muon_track"] = pass_3of5
+
+n_raw = int((feat_df["true_muon_flag"] == 1).sum())
+n_ns = int((feat_df["true_muon_flag"] == 0).sum())
+ns_vetoed_3of5 = int(((feat_df["true_muon_flag"] == 0) & (~pass_3of5)).sum())
+raw_kept_3of5 = int(((feat_df["true_muon_flag"] == 1) & pass_3of5).sum())
+raw_kept_clean = int(((feat_df["true_muon_flag"] == 1) & feat_df["clean_muon_track"]).sum())
+ns_leaked_clean = int(((feat_df["true_muon_flag"] == 0) & feat_df["clean_muon_track"]).sum())
+
+print(f"总事件数: {len(feat_df)} (原始事件: {n_raw}, 高频电噪: {n_ns})")
+print(f"3/5 拦截电噪: {ns_vetoed_3of5}/{n_ns} ({ns_vetoed_3of5/max(n_ns,1):.1%}) | 保留原始事件: {raw_kept_3of5}/{n_raw}")
+print(f"3/5 + 径迹 iForest 精筛后: 保留原始事件 {raw_kept_clean}/{n_raw} | 混入电噪 {ns_leaked_clean}/{n_ns}")
+if cand_mask.sum() >= 5:
+    print("\n3/5 候选中径迹异常分最高的前 5 个事件（越异常越可能是散乱/跳变巧合）：")
+    print(
+        feat_df.loc[cand_mask]
+        .sort_values("track_anomaly_score", ascending=False)[
+            ["event_id", "true_muon_flag", "line_rms_cm", "speed_mean_cm_ns", "xy_disp_total_cm", "track_anomaly_score"]
+        ]
+        .head(5)
+    )
